@@ -305,7 +305,7 @@ uv run pytest -v
 5. **断点续跑与坏行容错**：验证截断 JSON 行跳过、非 `ok` 状态重跑与仅增量扫描剩余任务。
 6. **单端故障隔离与端到端 CLI**：验证单子任务失败不拖垮全局，并端到端校验 `missing.csv`、`summary.csv`、`staging/` 拆分与观测输出。
 
-GitHub Actions CI 在 Python `3.9` / `3.11` / `3.12` 矩阵上自动执行语法检查与上述离线测试。
+GitHub Actions CI 在 Python `3.11` / `3.12` / `3.13` 矩阵上自动执行语法检查与上述离线测试（源码通过 `from __future__ import annotations` 保持 Python 3.9+ 兼容）。
 
 ---
 
