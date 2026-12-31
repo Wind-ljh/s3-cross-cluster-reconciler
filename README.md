@@ -16,7 +16,8 @@
 - **目录级前缀剪枝（Prefix Pruning）**：默认仅扫描源端一级目录，自动跳过目标端独有的新增增量分区（可用 `--include-new-only` 显式关闭）。
 - **二级小时级分片（Sub-Prefix Sharding）**：利用 `Delimiter="/"` 将大目录打散为小时级子任务，消除单日大目录导致的严重长尾倾斜；同时修复了混合层级（子目录 + 直属文件并存）时的直属对象漏扫边界问题。
 - **真非对称解耦并发 + 有界窗口背压（Decoupled Dual-Pool + Backpressure）**：源端与目标端使用完全解耦的两个独立线程池（如源 `4` / 目标 `8`），通过 `--window-size` 显式约束最大在途任务数，避免快端无限超前导致 `new_index` 内存堆积。
-- **JSONL 追加式断点续跑（Resumable Checkpointing）**：每完成一个子任务立刻 flush 追加至 `checkpoint_<bucket>.jsonl`，兼容坏行容错；收到 `Ctrl+C` 时通过 `stop_event` 秒级中断分页并取消排队任务，再次运行加 `--resume` 即可增量补扫。
+- **带任务身份指纹的 JSONL 断点续跑（Fingerprint-Guarded Checkpointing）**：每完成一个子任务立刻 flush 追加至 `checkpoint_<bucket>.jsonl`；断点文件内置 `run_id` 与配置指纹 `config_fingerprint`（覆盖桶名、源/目标 Endpoint、分片粒度、`--include-mismatch` 与截止时间水位线），`--resume` 时自动阻断跨桶、跨集群、改分片或跨迁移批次的脏断点误复用。
+- **截止时间水位线与一致性边界保护（Cutoff Watermark `--before`）**：支持传入带时区的 ISO-8601 时间戳（如 `--before 2026-12-31T00:00:00Z`），统一忽略双端晚于迁移冻结时刻的新增写入对象，消除扫描窗口期内增量上传造成的假阳性缺失报警。
 - **运行时并发与背压可观测性（Runtime Telemetry）**：实时打印当前活跃并发与窗口占用，汇总输出**源/目标端实际峰值并发**、**在途窗口峰值**、**快端提前缓存峰值**与**背压限流触发次数**。
 - **开源脱敏配置**：零硬编码内网域名、IP 或明文密钥，全部连接参数统一通过 CLI 参数或环境变量注入。
 
@@ -123,6 +124,30 @@ flowchart TD
 ### 4. 混合目录边界修复与伪目录过滤
 当某一级目录（如 `2026-01-01/`）**同时**包含小时级子目录（`2026-01-01/00/`）和直属对象（`2026-01-01/manifest.json`）时，仅调度子目录会导致直属文件静默漏扫。v4 在 `expand_to_subtasks` 中保留 `direct_level_objs`，在汇总阶段补拉目标端对应层级直属对象并统一纳入差集比对；同时通过 `IGNORE_DIR_MARKERS = True` 自动过滤以 `/` 结尾且大小为 `0` 的 S3 伪目录标记。
 
+### 5. 任务身份指纹校验（Checkpoint Identity & Run ID）
+仅凭 `task_prefix` 判断子任务已完成存在工程隐患：如果运维人员修改了 `--bucket`、源/目标 Endpoint、分片规则（`--no-sub-split`）、迁移数据批次或 `--before` 水位线后直接加 `--resume`，不仅会漏扫新配置，切换分片粒度时还会因父子前缀混用导致汇总**重复计数（Double Counting）**。为此断点文件采用双层校验：
+- 首行写入 `record_type="meta"` 元数据头，并在每条 `record_type="task"` 记录中携带 `run_id`、`config_fingerprint`、`bucket`、`source`、`target`；
+- `--resume` 启动时严格比对当前配置指纹及显式 `--run-id`（用于区分多次割接批次），任何不匹配立即报错退出（若仅切换等价 VIP/域名，可显式传入 `--force-resume` 放行）；
+- 最终汇总仅聚合当前活跃 `all_tasks` 范围内的子任务，确保续跑时新增 `--exclude` 也能生效。
+
+---
+
+## 分布式一致性语义与终态验收规范（Consistency Semantics & Acceptance Protocol）
+
+在分布式对象存储中，`ListObjectsV2` **不提供跨分页或跨集群的时间点快照隔离（Point-in-Time Snapshot Isolation）**。例如 `10:00` 扫描源端前缀、`10:05` 业务向源端写入新对象、`10:06` 扫描目标端对应前缀，双端看到的数据并非严格同一时刻的快照。
+
+为保证终态对账结论的工程可靠性，需结合**时间水位线**与**标准割接验收流程**：
+
+1. **只追加工作负载（Append-Only，如日志、归档、数仓分区）**：
+   - 可通过 `--before <ISO-8601>`（如 `--before 2026-12-31T00:00:00Z`）锚定迁移截止水位线，工具会自动忽略双端 `LastModified` 晚于该时刻的新增对象，无需停写即可排除增量上传引起的时间窗口假阳性。
+2. **存在原地覆盖或删除的工作负载（In-Place Overwrite / Delete）**：
+   - 由于覆盖写会推进旧 Key 的 `LastModified`，单靠客户端 `LastModified` 过滤无法还原历史版本快照。正式终态验收应遵循以下 **5 步验收 SOP**：
+     1. **冻结或切流**：在割接窗口暂停源端写入（或将新流量切至目标集群），记录冻结时间戳；
+     2. **排空同步队列**：等待迁移工具（如 `rclone` / 异步复制链路）消费完在途队列；
+     3. **首轮全量对账**：指定 `--run-id <批次号>`（必要时配合 `--before`）执行全量对账；
+     4. **失败分片清零**：若个别子任务因网络抖动失败，使用 `--resume` 增量补扫直至失败数为 `0`；
+     5. **差异集二次复核**：对 `missing_*.csv` 中检出的少量差异项做针对性二次校验或补传后复扫，彻底排除传输在途延迟带来的瞬态差异。
+
 ---
 
 ## 快速开始（Quick Start）
@@ -186,16 +211,19 @@ python -u diff_sync_data.py \
 ### 常用运行场景
 
 ```bash
-# 1. 中断或部分子任务失败后断点续扫（复用 checkpoint_<bucket>.jsonl）
+# 1. 中断或部分子任务失败后断点续扫（自动校验配置指纹与 run_id）
 python -u diff_sync_data.py --workers 4 --new-workers 8 --resume
 
-# 2. 排除临时目录
+# 2. 锚定迁移截止水位线并绑定割接批次号（忽略晚于该时刻的新增写入）
+python -u diff_sync_data.py --before 2026-12-31T00:00:00Z --run-id cutover-20261231-v1
+
+# 3. 排除临时目录
 python -u diff_sync_data.py --exclude staging,tmp
 
-# 3. 退回一级目录粒度（关闭二级子目录拆分）
+# 4. 退回一级目录粒度（关闭二级子目录拆分）
 python -u diff_sync_data.py --no-sub-split
 
-# 4. 连同目标端独有一级目录一并统计
+# 5. 连同目标端独有一级目录一并统计
 python -u diff_sync_data.py --include-new-only
 ```
 
@@ -239,7 +267,7 @@ python -u diff_sync_data.py --include-new-only
 
 | 文件 | 默认命名 | 字段 / 用途 |
 | --- | --- | --- |
-| 断点进度（JSONL） | `checkpoint_<bucket>.jsonl` | 每行一个已完成子任务的 JSON 汇总与差异行，支持 `--resume` 增量续扫与坏行跳过 |
+| 断点进度（JSONL） | `checkpoint_<bucket>.jsonl` | 首行为 `record_type="meta"`（含 `run_id`、`config_fingerprint`、桶/端点/水位线配置），后续每行为已完成子任务记录，支持身份校验、`--resume` 增量续扫与坏行跳过 |
 | 缺失明细（CSV） | `missing_<bucket>_<ts>.csv` | `key, size_bytes, size_human, last_modified, etag, diff_type`（`missing` 或 `size_mismatch(new=...)`） |
 | 目录聚合（CSV） | `summary_<bucket>_<ts>.csv` | `prefix, status, old_files, old_size_bytes, old_size_gb, new_files, new_size_bytes, new_size_gb, missing_files, missing_size_bytes, missing_size_gb, missing_size_human, mismatch_files, mismatch_size_bytes` |
 
@@ -275,17 +303,20 @@ python -u diff_sync_data.py --include-new-only
 | `--new-page-size` | `1000` | 目标端 `ListObjectsV2` 单页条数 |
 | `--no-sub-split` | `False` | 关闭二级子目录拆分，退回一级目录调度 |
 
-### 过滤、断点与输出
+### 过滤、一致性水位线、断点与输出
 
-| CLI 参数 | 默认值 | 说明 |
-| --- | --- | --- |
-| `--exclude` | `""` | 排除的一级目录，英文逗号分隔，如 `staging,tmp` |
-| `--include-mismatch` | `False` | 将同名但大小不一致的文件一并写入明细 CSV |
-| `--include-new-only` | `False` | 一并扫描目标端独有的一级目录 |
-| `--resume` | `False` | 开启断点续跑，跳过 checkpoint 中已完成子任务 |
-| `--checkpoint` | `checkpoint_<bucket>.jsonl` | 自定义断点 JSONL 路径 |
-| `--output` | `missing_<bucket>_<ts>.csv` | 自定义缺失明细 CSV 路径 |
-| `--summary-output` | `summary_<bucket>_<ts>.csv` | 自定义一级目录聚合 CSV 路径 |
+| CLI 参数 | 环境变量 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `--exclude` | — | `""` | 排除的一级目录，英文逗号分隔，如 `staging,tmp` |
+| `--before` | `S3_CUTOFF_BEFORE` | `""` | 迁移截止时间水位线（带时区 ISO-8601，如 `2026-12-31T00:00:00Z`），忽略双端晚于该时刻写入的对象 |
+| `--include-mismatch` | — | `False` | 将同名但大小不一致的文件一并写入明细 CSV |
+| `--include-new-only` | — | `False` | 一并扫描目标端独有的一级目录 |
+| `--resume` | — | `False` | 开启断点续跑，校验配置指纹并跳过已完成子任务 |
+| `--run-id` | `S3_RUN_ID` | 自动生成 | 对账批次/迁移版本标识；`--resume` 时若显式指定则强制校验批次一致性 |
+| `--force-resume` | — | `False` | 强制复用旧断点文件（跳过桶/端点/分片粒度/时间水位线/`run-id` 一致性校验） |
+| `--checkpoint` | — | `checkpoint_<bucket>.jsonl` | 自定义断点 JSONL 路径 |
+| `--output` | — | `missing_<bucket>_<ts>.csv` | 自定义缺失明细 CSV 路径 |
+| `--summary-output` | — | `summary_<bucket>_<ts>.csv` | 自定义一级目录聚合 CSV 路径 |
 
 ---
 
@@ -303,7 +334,9 @@ uv run pytest -v
 3. **差集与大小不一致统计口径**：验证 `include_mismatch` 开关及字节累加准确性。
 4. **混合目录直属文件防漏扫**：验证同层级同时存在子目录、直属文件及 0 字节伪目录标记时的精准处理。
 5. **断点续跑与坏行容错**：验证截断 JSON 行跳过、非 `ok` 状态重跑与仅增量扫描剩余任务。
-6. **单端故障隔离与端到端 CLI**：验证单子任务失败不拖垮全局，并端到端校验 `missing.csv`、`summary.csv`、`staging/` 拆分与观测输出。
+6. **断点任务身份指纹与批次防串扰**：验证桶名、Endpoint、分片粒度、截止水位线或 `--run-id` 变更时自动拒绝脏断点，以及 `--force-resume` 显式放行。
+7. **截止时间水位线（`--before`）与时区校验**：验证无时区时间戳拦截，以及扫描窗口期内新上传对象被精准过滤、不触发假阳性缺失报警。
+8. **单端故障隔离与端到端 CLI**：验证单子任务失败不拖垮全局，并端到端校验 `missing.csv`、`summary.csv`、`staging/` 拆分与观测输出。
 
 GitHub Actions CI 在 Python `3.11` / `3.12` / `3.13` 矩阵上自动执行语法检查与上述离线测试（源码通过 `from __future__ import annotations` 保持 Python 3.9+ 兼容）。
 

@@ -10,14 +10,15 @@ Heterogeneous S3-Compatible Object Storage Reconciler (Read-Only)
 3. 真非对称解耦并发 + 有界窗口背压：
    - 源端与目标端使用两个完全解耦的独立线程池（如源 4 / 目标 8）
    - 主线程事件协调器通过有界在途窗口（--window-size）控制最大超前缓存量，防 OOM
-4. JSONL 追加式断点续跑：逐子任务实时落盘，支持中断后 --resume 增量补扫与最终全量聚合
-5. 运行时并发可观测性：输出实际峰值并发、窗口占用峰值与背压触发次数
+4. 带任务身份指纹的 JSONL 断点续跑：记录 run_id 与配置指纹（桶/端点/分片粒度/时间水位线），防止跨批次或改参误复用旧断点
+5. 截止时间水位线（--before）与运行时可观测性：支持按 LastModified 锚定对账时间窗口，并输出实际峰值并发、窗口占用峰值与背压触发次数
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import queue
@@ -27,7 +28,7 @@ import time
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 import boto3
@@ -37,6 +38,66 @@ from botocore.exceptions import ClientError
 IGNORE_DIR_MARKERS = True  # 忽略以 "/" 结尾且大小为 0 的 S3 伪目录标记
 GB = 1024 ** 3
 _thread_local = threading.local()
+
+
+class CheckpointMismatchError(ValueError):
+    """断点文件的任务身份或配置指纹与当前运行参数不一致"""
+
+
+def normalize_endpoint(url: str) -> str:
+    return url.strip().rstrip("/").lower()
+
+
+@dataclass(frozen=True)
+class CheckpointIdentity:
+    bucket: str
+    source_endpoint: str
+    target_endpoint: str
+    split_sub: bool
+    include_mismatch: bool
+    cutoff_before: str = ""
+
+    def to_config_dict(self) -> dict[str, Any]:
+        return {
+            "bucket": self.bucket,
+            "source": normalize_endpoint(self.source_endpoint),
+            "target": normalize_endpoint(self.target_endpoint),
+            "split_sub": self.split_sub,
+            "include_mismatch": self.include_mismatch,
+            "cutoff_before": self.cutoff_before,
+        }
+
+    @property
+    def fingerprint(self) -> str:
+        canonical = json.dumps(self.to_config_dict(), sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def parse_cutoff_time(raw: str) -> datetime | None:
+    val = raw.strip()
+    if not val:
+        return None
+    iso_str = val[:-1] + "+00:00" if val.endswith(("Z", "z")) else val
+    try:
+        dt = datetime.fromisoformat(iso_str)
+    except ValueError as exc:
+        raise ValueError(
+            f"无效的 --before 时间格式 '{raw}'，请使用带时区的 ISO-8601 格式（如 2026-12-31T00:00:00Z 或 2026-12-31T08:00:00+08:00）"
+        ) from exc
+    if dt.tzinfo is None:
+        raise ValueError(
+            f"--before 时间 '{raw}' 缺少时区信息，请显式指定 Z 或时区偏移（如 +08:00）以避免跨时区歧义"
+        )
+    return dt.astimezone(timezone.utc)
+
+
+def _is_after_cutoff(last_modified: Any, cutoff_dt: datetime | None) -> bool:
+    if cutoff_dt is None or not last_modified:
+        return False
+    if isinstance(last_modified, datetime):
+        obj_dt = last_modified if last_modified.tzinfo else last_modified.replace(tzinfo=timezone.utc)
+        return obj_dt > cutoff_dt
+    return False
 
 
 @dataclass(frozen=True)
@@ -182,7 +243,12 @@ def check_bucket(client, bucket: str, label: str) -> None:
         sys.exit(1)
 
 
-def list_one_level(client, bucket: str, prefix: str = "") -> tuple[list[str], list[dict]]:
+def list_one_level(
+    client,
+    bucket: str,
+    prefix: str = "",
+    cutoff_dt: datetime | None = None,
+) -> tuple[list[str], list[dict]]:
     """按 Delimiter='/' 列出当前层级的子目录前缀与直属文件"""
     paginator = client.get_paginator("list_objects_v2")
     prefixes: list[str] = []
@@ -198,6 +264,8 @@ def list_one_level(client, bucket: str, prefix: str = "") -> tuple[list[str], li
             size = int(obj["Size"])
             if IGNORE_DIR_MARKERS and key.endswith("/") and size == 0:
                 continue
+            if _is_after_cutoff(obj.get("LastModified"), cutoff_dt):
+                continue
             direct_objs.append(obj)
     return prefixes, direct_objs
 
@@ -208,6 +276,7 @@ def expand_to_subtasks(
     top_prefixes: list[str],
     workers: int,
     split_sub: bool,
+    cutoff_dt: datetime | None = None,
 ) -> tuple[list[tuple[str, str]], list[tuple[str, list[dict]]]]:
     """将一级目录展开为二级目录子任务；保留同时存在子目录与直属文件时的直属对象"""
     if not split_sub:
@@ -218,7 +287,7 @@ def expand_to_subtasks(
 
     def _expand_one(top_p: str):
         old_c = get_thread_client("expand_old_client", old_conf)
-        sub_p, d_objs = list_one_level(old_c, bucket, prefix=top_p)
+        sub_p, d_objs = list_one_level(old_c, bucket, prefix=top_p, cutoff_dt=cutoff_dt)
         return top_p, sub_p, d_objs
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -241,6 +310,7 @@ def _list_old_prefix(
     prefix: str,
     old_page_size: int,
     stop_event: threading.Event,
+    cutoff_dt: datetime | None = None,
 ) -> list[tuple[str, int, str, str]]:
     """源端（如 MinIO）拉取指定前缀的对象列表"""
     old_c = get_thread_client("old_client", old_conf)
@@ -258,6 +328,8 @@ def _list_old_prefix(
             size = int(obj["Size"])
             if IGNORE_DIR_MARKERS and key.endswith("/") and size == 0:
                 continue
+            if _is_after_cutoff(obj.get("LastModified"), cutoff_dt):
+                continue
             last_mod = obj["LastModified"].isoformat() if obj.get("LastModified") else ""
             etag = obj.get("ETag", "").strip('"')
             objs.append((key, size, last_mod, etag))
@@ -270,6 +342,7 @@ def _list_new_prefix(
     prefix: str,
     new_page_size: int,
     stop_event: threading.Event,
+    cutoff_dt: datetime | None = None,
 ) -> tuple[dict[str, int], int]:
     """目标端（如 Ceph）拉取指定前缀的 Key -> Size 索引"""
     new_c = get_thread_client("new_client", new_conf)
@@ -287,6 +360,8 @@ def _list_new_prefix(
             key = obj["Key"]
             size = int(obj["Size"])
             if IGNORE_DIR_MARKERS and key.endswith("/") and size == 0:
+                continue
+            if _is_after_cutoff(obj.get("LastModified"), cutoff_dt):
                 continue
             new_index[key] = size
             new_size += size
@@ -377,6 +452,9 @@ def run_decoupled_scan(
     include_mismatch: bool,
     ckpt_path: str,
     completed_map: dict[str, dict],
+    run_id: str = "",
+    identity: CheckpointIdentity | None = None,
+    cutoff_dt: datetime | None = None,
 ) -> tuple[list[tuple[str, str, str]], RuntimeMetrics, bool]:
     """
     核心调度器：解耦双线程池 + 有界滑动窗口背压
@@ -412,12 +490,22 @@ def run_decoupled_scan(
                 tp, top = pending_tasks[next_idx]
                 next_idx += 1
                 st = InFlightTask(task_prefix=tp, top_prefix=top)
+                old_args: tuple[Any, ...] = (
+                    (old_conf, bucket, tp, old_page_size, stop_event)
+                    if cutoff_dt is None
+                    else (old_conf, bucket, tp, old_page_size, stop_event, cutoff_dt)
+                )
+                new_args: tuple[Any, ...] = (
+                    (new_conf, bucket, tp, new_page_size, stop_event)
+                    if cutoff_dt is None
+                    else (new_conf, bucket, tp, new_page_size, stop_event, cutoff_dt)
+                )
                 st.old_future = old_pool.submit(
                     _run_side,
                     "old",
                     tp,
                     _list_old_prefix,
-                    (old_conf, bucket, tp, old_page_size, stop_event),
+                    old_args,
                     metrics,
                     event_q,
                 )
@@ -426,7 +514,7 @@ def run_decoupled_scan(
                     "new",
                     tp,
                     _list_new_prefix,
-                    (new_conf, bucket, tp, new_page_size, stop_event),
+                    new_args,
                     metrics,
                     event_q,
                 )
@@ -489,6 +577,14 @@ def run_decoupled_scan(
                         new_size=st.new_size,
                         include_mismatch=include_mismatch,
                     )
+                    if run_id:
+                        res["run_id"] = run_id
+                    if identity is not None:
+                        res["record_type"] = "task"
+                        res["config_fingerprint"] = identity.fingerprint
+                        res["bucket"] = identity.bucket
+                        res["source"] = normalize_endpoint(identity.source_endpoint)
+                        res["target"] = normalize_endpoint(identity.target_endpoint)
                     completed_map[tp] = res
                     ckpt_f.write(json.dumps(res, ensure_ascii=False) + "\n")
                     ckpt_f.flush()
@@ -524,10 +620,92 @@ def run_decoupled_scan(
     return failed_tasks, metrics, interrupted
 
 
-def load_checkpoint(ckpt_path: str) -> dict[str, dict]:
+def build_run_id(identity: CheckpointIdentity, explicit_run_id: str = "") -> str:
+    if explicit_run_id.strip():
+        return explicit_run_id.strip()
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"{ts}-{identity.fingerprint[:8]}"
+
+
+def write_checkpoint_meta(ckpt_path: str, run_id: str, identity: CheckpointIdentity) -> None:
+    meta = {
+        "record_type": "meta",
+        "run_id": run_id,
+        "config_fingerprint": identity.fingerprint,
+        **identity.to_config_dict(),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    with open(ckpt_path, mode="a", encoding="utf-8") as f:
+        f.write(json.dumps(meta, ensure_ascii=False) + "\n")
+
+
+def _validate_checkpoint_record(
+    rec: dict[str, Any],
+    expected_identity: CheckpointIdentity,
+    explicit_run_id: str,
+) -> None:
+    mismatches: list[str] = []
+    expected_cfg = expected_identity.to_config_dict()
+
+    for key in ("bucket", "source", "target", "split_sub", "include_mismatch", "cutoff_before"):
+        if key in rec and rec[key] != expected_cfg[key]:
+            mismatches.append(f"{key}: checkpoint={rec[key]!r} != current={expected_cfg[key]!r}")
+
+    rec_fp = rec.get("config_fingerprint")
+    if rec_fp and rec_fp != expected_identity.fingerprint and not mismatches:
+        mismatches.append(
+            f"config_fingerprint: checkpoint={rec_fp!r} != current={expected_identity.fingerprint!r}"
+        )
+
+    if explicit_run_id:
+        rec_run_id = rec.get("run_id", "")
+        if rec_run_id != explicit_run_id:
+            mismatches.append(
+                f"run_id: checkpoint={rec_run_id or '<legacy-missing>'!r} != current={explicit_run_id!r}"
+            )
+
+    if mismatches:
+        raise CheckpointMismatchError(
+            "断点文件任务身份与当前配置不一致（防止跨桶/跨集群/改分片或跨迁移批次误复用旧结果）：\n  - "
+            + "\n  - ".join(mismatches)
+        )
+
+
+def resolve_checkpoint_run_id(
+    ckpt_path: str,
+    identity: CheckpointIdentity,
+    explicit_run_id: str = "",
+) -> str:
+    if explicit_run_id.strip():
+        return explicit_run_id.strip()
+    if os.path.exists(ckpt_path):
+        with open(ckpt_path, mode="r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict) and rec.get("run_id"):
+                    return str(rec["run_id"])
+    return build_run_id(identity)
+
+
+def load_checkpoint(
+    ckpt_path: str,
+    expected_identity: CheckpointIdentity | None = None,
+    explicit_run_id: str = "",
+    force_resume: bool = False,
+) -> dict[str, dict]:
     completed: dict[str, dict] = {}
     if not os.path.exists(ckpt_path):
         return completed
+
+    exp_run_id = explicit_run_id.strip()
+    saw_fingerprint = False
+
     with open(ckpt_path, mode="r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -535,10 +713,27 @@ def load_checkpoint(ckpt_path: str) -> dict[str, dict]:
                 continue
             try:
                 rec = json.loads(line)
-                if rec.get("status") == "ok" and rec.get("task_prefix"):
-                    completed[rec["task_prefix"]] = rec
             except json.JSONDecodeError:
                 continue
+            if not isinstance(rec, dict):
+                continue
+
+            if rec.get("record_type") == "meta":
+                saw_fingerprint = True
+                if expected_identity is not None and not force_resume:
+                    _validate_checkpoint_record(rec, expected_identity, exp_run_id)
+                continue
+
+            if rec.get("status") == "ok" and rec.get("task_prefix"):
+                if any(k in rec for k in ("config_fingerprint", "bucket", "source", "target", "run_id")):
+                    saw_fingerprint = True
+                if expected_identity is not None and not force_resume:
+                    _validate_checkpoint_record(rec, expected_identity, exp_run_id)
+                completed[rec["task_prefix"]] = rec
+
+    if expected_identity is not None and completed and not saw_fingerprint and not force_resume:
+        print("[WARN] 断点文件缺少任务身份元数据（旧版格式），已按兼容模式加载。", flush=True)
+
     return completed
 
 
@@ -648,11 +843,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--new-page-size", type=int, default=1000, help="目标端单页列举条数（默认 1000）")
     parser.add_argument("--no-sub-split", action="store_true", help="关闭二级子目录拆分，退回一级目录调度")
 
-    # 过滤、断点与输出
+    # 过滤、一致性水位线、断点与输出
     parser.add_argument("--exclude", default="", help="排除的一级目录，英文逗号分隔，如 staging,tmp")
+    parser.add_argument(
+        "--before",
+        default=os.getenv("S3_CUTOFF_BEFORE", ""),
+        help="迁移截止时间水位线（带时区 ISO-8601，如 2026-12-31T00:00:00Z），忽略双端晚于该时刻写入的对象",
+    )
     parser.add_argument("--include-mismatch", action="store_true", help="将同名但大小不一致的文件一并写入明细 CSV")
     parser.add_argument("--include-new-only", action="store_true", help="一并扫描目标端独有的一级目录")
-    parser.add_argument("--resume", action="store_true", help="开启断点续跑，跳过 checkpoint 中已完成子任务")
+    parser.add_argument("--resume", action="store_true", help="开启断点续跑，校验任务指纹并跳过已完成子任务")
+    parser.add_argument(
+        "--run-id",
+        default=os.getenv("S3_RUN_ID", ""),
+        help="对账批次/迁移版本标识（默认自动生成；--resume 时若显式指定则强制校验批次一致性）",
+    )
+    parser.add_argument(
+        "--force-resume",
+        action="store_true",
+        help="强制复用断点文件（跳过 bucket/endpoint/分片粒度/时间水位线/run-id 一致性校验）",
+    )
     parser.add_argument("--checkpoint", default="", help="断点文件路径（默认 checkpoint_<bucket>.jsonl）")
     parser.add_argument("--output", default="", help="自定义缺失明细 CSV 路径")
     parser.add_argument("--summary-output", default="", help="自定义按一级目录聚合 CSV 路径")
@@ -683,6 +893,13 @@ def main() -> None:
         print("[ERROR] --workers 和 --new-workers 必须大于 0")
         sys.exit(1)
 
+    try:
+        cutoff_dt = parse_cutoff_time(args.before)
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", flush=True)
+        sys.exit(1)
+    cutoff_iso = cutoff_dt.isoformat() if cutoff_dt is not None else ""
+
     min_window = max(args.workers, args.new_workers)
     window_size = args.window_size if args.window_size > 0 else min_window * 3
     if window_size < min_window:
@@ -704,17 +921,61 @@ def main() -> None:
 
     start = time.time()
     bucket = args.bucket.strip()
+    split_sub = not args.no_sub_split
     ckpt_path = args.checkpoint or f"checkpoint_{bucket}.jsonl"
     exclude_set = {x.strip().strip("/") for x in args.exclude.split(",") if x.strip()}
+
+    identity = CheckpointIdentity(
+        bucket=bucket,
+        source_endpoint=old_conf.endpoint_url,
+        target_endpoint=new_conf.endpoint_url,
+        split_sub=split_sub,
+        include_mismatch=args.include_mismatch,
+        cutoff_before=cutoff_iso,
+    )
+
+    if args.resume:
+        try:
+            completed_map = load_checkpoint(
+                ckpt_path,
+                expected_identity=identity,
+                explicit_run_id=args.run_id,
+                force_resume=args.force_resume,
+            )
+        except CheckpointMismatchError as exc:
+            print(
+                f"[ERROR] {exc}\n"
+                f"提示: 若本次为新批次/新配置对账，请去掉 --resume（或指定新的 --checkpoint）；"
+                f"若确认底层数据等价（如仅切换 VIP/域名），可加 --force-resume 强制复用。",
+                flush=True,
+            )
+            sys.exit(1)
+        had_ckpt = os.path.exists(ckpt_path)
+        run_id = resolve_checkpoint_run_id(ckpt_path, identity, explicit_run_id=args.run_id)
+        if not had_ckpt:
+            write_checkpoint_meta(ckpt_path, run_id, identity)
+        print(
+            f"[断点续跑] run_id={run_id} (指纹 {identity.fingerprint}) | "
+            f"从 {ckpt_path} 加载了 {len(completed_map)} 个已完成子任务",
+            flush=True,
+        )
+    else:
+        completed_map = {}
+        if os.path.exists(ckpt_path):
+            os.remove(ckpt_path)
+        run_id = build_run_id(identity, explicit_run_id=args.run_id)
+        write_checkpoint_meta(ckpt_path, run_id, identity)
 
     old_c = create_s3_client(old_conf)
     new_c = create_s3_client(new_conf)
     check_bucket(old_c, bucket, "源集群(Old)")
     check_bucket(new_c, bucket, "目标集群(New)")
+    if cutoff_dt is not None:
+        print(f"[水位线] 已启用截止时间过滤: LastModified <= {cutoff_iso}", flush=True)
 
     print("正在获取一级目录列表 ...", flush=True)
-    old_prefixes, old_root = list_one_level(old_c, bucket)
-    new_prefixes, new_root = list_one_level(new_c, bucket)
+    old_prefixes, old_root = list_one_level(old_c, bucket, cutoff_dt=cutoff_dt)
+    new_prefixes, new_root = list_one_level(new_c, bucket, cutoff_dt=cutoff_dt)
 
     raw_targets = sorted(set(old_prefixes) | set(new_prefixes)) if args.include_new_only else sorted(old_prefixes)
     target_top = [p for p in raw_targets if p.rstrip("/") not in exclude_set]
@@ -726,20 +987,19 @@ def main() -> None:
         flush=True,
     )
     all_tasks, direct_level_objs = expand_to_subtasks(
-        old_conf, bucket, target_top, workers=args.workers, split_sub=not args.no_sub_split
+        old_conf,
+        bucket,
+        target_top,
+        workers=args.workers,
+        split_sub=split_sub,
+        cutoff_dt=cutoff_dt,
     )
 
-    if args.resume:
-        completed_map = load_checkpoint(ckpt_path)
-        print(f"[断点续跑] 从 {ckpt_path} 加载了 {len(completed_map)} 个已完成子任务", flush=True)
-    else:
-        completed_map = {}
-        if os.path.exists(ckpt_path):
-            os.remove(ckpt_path)
-
+    active_task_prefixes = {tp for tp, _ in all_tasks}
+    done_in_scope = sum(1 for tp in active_task_prefixes if tp in completed_map)
     pending_tasks = [(tp, top) for tp, top in all_tasks if tp not in completed_map]
     print(
-        f"共 {len(all_tasks)} 个子任务（已完成 {len(all_tasks) - len(pending_tasks)}，待扫描 {len(pending_tasks)}），\n"
+        f"批次 {run_id} | 共 {len(all_tasks)} 个子任务（已完成 {done_in_scope}，待扫描 {len(pending_tasks)}），\n"
         f"启动解耦双池: 源端 {args.workers} 线程(分页 {args.old_page_size}) + "
         f"目标端 {args.new_workers} 线程(分页 {args.new_page_size}) | "
         f"有界在途窗口: {window_size}\n",
@@ -759,6 +1019,9 @@ def main() -> None:
         include_mismatch=args.include_mismatch,
         ckpt_path=ckpt_path,
         completed_map=completed_map,
+        run_id=run_id,
+        identity=identity,
+        cutoff_dt=cutoff_dt,
     )
 
     # 汇总所有已完成子任务，导出最终明细 CSV 与聚合 CSV
@@ -792,14 +1055,16 @@ def main() -> None:
 
         # 2. 处理混合层级中一级目录直属文件（避免展开二级目录时遗漏）
         for top_p, d_objs in direct_level_objs:
-            _, new_d_objs = list_one_level(new_c, bucket, prefix=top_p)
+            _, new_d_objs = list_one_level(new_c, bucket, prefix=top_p, cutoff_dt=cutoff_dt)
             _diff_direct_objects(
                 top_p, d_objs, new_d_objs, args.include_mismatch, writer, totals, top_agg
             )
 
-        # 3. 写入所有已完成子任务的明细并按一级目录聚合
-        for tp in sorted(completed_map):
-            res = completed_map[tp]
+        # 3. 写入当前活跃范围内已完成子任务的明细并按一级目录聚合
+        for tp in sorted(active_task_prefixes):
+            res = completed_map.get(tp)
+            if res is None:
+                continue
             top = res["top_prefix"]
             if res.get("rows"):
                 writer.writerows(res["rows"])
@@ -820,14 +1085,17 @@ def main() -> None:
     staging_miss_cnt = sum(r["missing_count"] for r in staging_recs)
     staging_miss_sz = sum(r["missing_size"] for r in staging_recs)
 
+    completed_in_scope = sum(1 for tp in active_task_prefixes if tp in completed_map)
     new_label = "目标集群(全量目录)" if args.include_new_only else "目标集群(对应目录)"
     elapsed = time.time() - start
     print("\n" + "=" * 76)
     print(
         f"对账{'中断已保存' if interrupted else '汇总完成'} | "
-        f"桶: {bucket} | 子任务完成: {len(completed_map)}/{len(all_tasks)}"
+        f"桶: {bucket} | 批次: {run_id} | 子任务完成: {completed_in_scope}/{len(all_tasks)}"
     )
     print("=" * 76)
+    if cutoff_dt is not None:
+        print(f"截止时间水位线   : <= {cutoff_iso}")
     print(f"源集群(Old)      : {totals['old_count']:,} 个文件 | {format_size(totals['old_size'])}")
     print(f"{new_label} : {totals['new_count']:,} 个文件 | {format_size(totals['new_size'])}")
     print("-" * 76)

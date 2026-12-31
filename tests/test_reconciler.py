@@ -485,3 +485,162 @@ def test_e2e_cli_outputs_and_staging_breakdown(
     assert summary_rows["2026-01-01/"]["missing_files"] == "2"
     assert summary_rows["2026-01-01/"]["mismatch_files"] == "1"
     assert summary_rows["staging/"]["missing_files"] == "1"
+
+
+def test_checkpoint_identity_rejects_mismatched_config_or_run_id(tmp_path: Path) -> None:
+    """Resuming must reject bucket/endpoint/split_sub/cutoff/run_id mismatches unless forced."""
+    ckpt = tmp_path / "checkpoint.jsonl"
+    base_id = dsd.CheckpointIdentity(
+        bucket="sync-data",
+        source_endpoint="http://old-minio.local:9000/",
+        target_endpoint="http://new-ceph.local:80/",
+        split_sub=True,
+        include_mismatch=False,
+        cutoff_before="2026-01-01T10:00:00+00:00",
+    )
+    dsd.write_checkpoint_meta(str(ckpt), run_id="20260101-wave1", identity=base_id)
+    task_rec = {
+        "record_type": "task",
+        "run_id": "20260101-wave1",
+        "config_fingerprint": base_id.fingerprint,
+        "bucket": "sync-data",
+        "source": "http://old-minio.local:9000",
+        "target": "http://new-ceph.local:80",
+        "task_prefix": "2026-01-01/00/",
+        "top_prefix": "2026-01-01/",
+        "status": "ok",
+        "old_count": 1, "old_size": 10,
+        "new_count": 1, "new_size": 10,
+        "missing_count": 0, "missing_size": 0,
+        "mismatch_count": 0, "mismatch_size": 0,
+        "rows": [],
+    }
+    with ckpt.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(task_rec) + "\n")
+
+    # Matching config (even with normalized case / trailing slash differences) succeeds.
+    equiv_id = dsd.CheckpointIdentity(
+        bucket="sync-data",
+        source_endpoint="HTTP://OLD-MINIO.LOCAL:9000",
+        target_endpoint="http://new-ceph.local:80",
+        split_sub=True,
+        include_mismatch=False,
+        cutoff_before="2026-01-01T10:00:00+00:00",
+    )
+    loaded = dsd.load_checkpoint(str(ckpt), expected_identity=equiv_id)
+    assert list(loaded.keys()) == ["2026-01-01/00/"]
+    assert dsd.resolve_checkpoint_run_id(str(ckpt), equiv_id) == "20260101-wave1"
+
+    # Changing bucket, endpoint, split_sub, or cutoff_before must raise CheckpointMismatchError.
+    for bad_id in (
+        dsd.CheckpointIdentity("other-bkt", equiv_id.source_endpoint, equiv_id.target_endpoint, True, False, equiv_id.cutoff_before),
+        dsd.CheckpointIdentity("sync-data", "http://other-minio:9000", equiv_id.target_endpoint, True, False, equiv_id.cutoff_before),
+        dsd.CheckpointIdentity("sync-data", equiv_id.source_endpoint, equiv_id.target_endpoint, False, False, equiv_id.cutoff_before),
+        dsd.CheckpointIdentity("sync-data", equiv_id.source_endpoint, equiv_id.target_endpoint, True, False, ""),
+    ):
+        with pytest.raises(dsd.CheckpointMismatchError):
+            dsd.load_checkpoint(str(ckpt), expected_identity=bad_id)
+
+    # Explicit migration version / run_id mismatch must also be rejected.
+    with pytest.raises(dsd.CheckpointMismatchError):
+        dsd.load_checkpoint(str(ckpt), expected_identity=equiv_id, explicit_run_id="20260102-wave2")
+
+    # force_resume=True explicitly overrides validation when operator confirms equivalence.
+    forced = dsd.load_checkpoint(
+        str(ckpt),
+        expected_identity=dsd.CheckpointIdentity("sync-data", "http://vip-minio:9000", equiv_id.target_endpoint, True, False, equiv_id.cutoff_before),
+        force_resume=True,
+    )
+    assert list(forced.keys()) == ["2026-01-01/00/"]
+
+
+def test_parse_cutoff_time_requires_timezone() -> None:
+    assert dsd.parse_cutoff_time("") is None
+    dt_z = dsd.parse_cutoff_time("2026-12-31T00:00:00Z")
+    dt_cn = dsd.parse_cutoff_time("2026-12-31T08:00:00+08:00")
+    assert dt_z == dt_cn == datetime(2026, 12, 31, 0, 0, 0, tzinfo=timezone.utc)
+
+    with pytest.raises(ValueError, match="缺少时区信息"):
+        dsd.parse_cutoff_time("2026-12-31T00:00:00")
+    with pytest.raises(ValueError, match="无效的 --before"):
+        dsd.parse_cutoff_time("not-a-date")
+
+
+def test_cutoff_before_filters_post_watermark_writes_e2e(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Objects written after --before cutoff must not cause false-positive missing diffs."""
+    t_before = datetime(2026, 1, 1, 10, 0, 0, tzinfo=timezone.utc)
+    t_after = datetime(2026, 1, 1, 10, 5, 0, tzinfo=timezone.utc)
+
+    def _obj_at(key: str, size: int, ts: datetime) -> dict[str, Any]:
+        return {"Key": key, "Size": size, "LastModified": ts, "ETag": '"e1"'}
+
+    old_client = FakeS3Client([
+        _obj_at("root_early_miss.txt", 64, t_before),
+        _obj_at("root_late_new.txt", 64, t_after),
+        _obj_at("2026-01-01/direct_late.json", 128, t_after),
+        _obj_at("2026-01-01/00/synced.bin", 100, t_before),
+        _obj_at("2026-01-01/00/real_miss.bin", 200, t_before),
+        _obj_at("2026-01-01/00/in_flight_upload.bin", 999, t_after),
+    ])
+    new_client = FakeS3Client([
+        _obj_at("2026-01-01/00/synced.bin", 100, t_before),
+        _obj_at("2026-01-01/00/target_late_extra.bin", 888, t_after),
+    ])
+
+    monkeypatch.setattr(
+        dsd,
+        "create_s3_client",
+        lambda conf, read_timeout=120: old_client if "old" in conf.endpoint_url else new_client,
+    )
+    monkeypatch.setattr(
+        dsd,
+        "get_thread_client",
+        lambda attr, conf, read_timeout=120: old_client if "old" in conf.endpoint_url else new_client,
+    )
+
+    monkeypatch.setenv("S3_BUCKET", "sync-data")
+    monkeypatch.setenv("OLD_S3_ENDPOINT", "http://old-minio.example.local")
+    monkeypatch.setenv("OLD_S3_ACCESS_KEY", "dummy-old-ak")
+    monkeypatch.setenv("OLD_S3_SECRET_KEY", "dummy-old-sk")
+    monkeypatch.setenv("NEW_S3_ENDPOINT", "http://new-ceph.example.local")
+    monkeypatch.setenv("NEW_S3_ACCESS_KEY", "dummy-new-ak")
+    monkeypatch.setenv("NEW_S3_SECRET_KEY", "dummy-new-sk")
+
+    ckpt = tmp_path / "checkpoint.jsonl"
+    out_csv = tmp_path / "missing.csv"
+    sum_csv = tmp_path / "summary.csv"
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "diff_sync_data.py",
+            "--workers", "2",
+            "--new-workers", "4",
+            "--before", "2026-01-01T10:02:00Z",
+            "--run-id", "20260101-cutover-01",
+            "--checkpoint", str(ckpt),
+            "--output", str(out_csv),
+            "--summary-output", str(sum_csv),
+        ],
+    )
+
+    dsd.main()
+    stdout = capsys.readouterr().out
+    assert "20260101-cutover-01" in stdout
+    assert "截止时间水位线" in stdout
+
+    with out_csv.open(encoding="utf-8-sig", newline="") as f:
+        missing_keys = [r["key"] for r in csv.DictReader(f)]
+    assert sorted(missing_keys) == ["2026-01-01/00/real_miss.bin", "root_early_miss.txt"]
+
+    ckpt_records = [json.loads(line) for line in ckpt.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert ckpt_records[0]["record_type"] == "meta"
+    assert ckpt_records[0]["run_id"] == "20260101-cutover-01"
+    assert ckpt_records[0]["cutoff_before"] == "2026-01-01T10:02:00+00:00"
+    assert ckpt_records[1]["record_type"] == "task"
+    assert ckpt_records[1]["run_id"] == "20260101-cutover-01"
+    assert ckpt_records[1]["bucket"] == "sync-data"
+
